@@ -1,0 +1,99 @@
+
+Abaixo está a análise do cenário e o runbook estruturado para otimizar o tempo de resposta do plantonista, reduzindo o tempo de resolução de 40 minutos para uma atuação ágil e padronizada.
+
+Análise do Cenário
+O principal ofensor para este alerta ocorrer com tanta frequência (média de 4x na semana) e exigir intervenção manual é um desalinhamento na configuração do HPA. O HPA está configurado para escalar com base na CPU (target 70%), mas o alerta é de Memória (>85%).
+
+Isso significa que, se a aplicação sofrer um vazamento de memória (memory leak) ou processar cargas de dados pesadas que exijam muita RAM mas pouca CPU, o Kubernetes não adicionará novas réplicas. Os pods continuarão acumulando uso de memória até atingirem o limite (100%) e sofrerem OOMKilled (Out Of Memory), gerando instabilidade. O runbook abaixo foca em identificar a causa (carga x leak) e mitigar o problema rapidamente.
+
+📖 Runbook: [CRITICAL] High memory usage on Chronos API pods
+1. Passos Iniciais de Diagnóstico
+Objetivo: Confirmar o impacto, identificar os pods afetados e avisar os stakeholders.
+
+Acknowledge (Reconhecimento):
+
+Envie uma mensagem no canal #oncall-chronos no Slack informando que você assumiu o alerta.
+
+Exemplo: @here Assumindo o alerta de High Memory no Chronos API. Iniciando diagnóstico.
+
+Verificar o consumo atual dos Pods:
+Execute o comando abaixo para listar os pods do Chronos e validar quais estão com a memória estourando:
+
+Bash
+kubectl top pods -n production -l app=chronos-api
+Verificação esperada: Identificar se o problema é isolado (apenas 1 ou 2 pods com >85% de RAM) ou generalizado (todos os 6+ pods afetados).
+
+Verificar se há reinícios por OOMKilled:
+
+Bash
+kubectl get pods -n production -l app=chronos-api
+Verificação esperada: Observe a coluna RESTARTS. Se houver pods reiniciando frequentemente e o status for CrashLoopBackOff ou OOMKilled, a aplicação já está caindo por falta de memória.
+
+2. Investigação de Causa Raiz Imediata
+Objetivo: Descobrir se a memória alta é causada por travamento em dependências (Postgres/SQS) ou carga anômala.
+
+Inspecionar os logs por erros de dependência (Ledger ou Reactor):
+Busque por timeouts de banco de dados ou falhas na fila nos últimos 10 minutos (via CLI ou no Beacon).
+
+Bash
+kubectl logs --tail=200 -n production deployment/chronos-api | grep -iE "error|timeout|ledger|reactor|sqs|postgres"
+Verificação esperada: Se os logs mostrarem "connection timeout" com o Ledger (PostgreSQL) ou falha ao ler do Reactor (SQS), as requisições estão enfileiradas na memória dos pods aguardando resposta. O problema não é o Chronos, mas a dependência.
+
+Checar o Dashboard do Grafana:
+
+Abra o dashboard do Chronos no Grafana.
+
+Analise o painel de Throughput (RPS) e Latência.
+
+Verificação esperada: Se o RPS estiver normal, é provável que seja um Memory Leak. Se o RPS estiver 3x ou 4x acima do normal, é um pico de tráfego (Spike).
+
+3. Comandos de Mitigação
+Escolha a ação de acordo com o diagnóstico do passo anterior.
+
+Cenário A: Memory Leak ou Travamento (RPS normal, memória subindo)
+A ação mais rápida para restaurar o serviço é reciclar os pods afetados. O Argo CD irá manter a sincronia da deployment.
+
+Reiniciar a deployment:
+
+Bash
+kubectl rollout restart deployment/chronos-api -n production
+Acompanhar a recriação dos pods:
+
+Bash
+kubectl rollout status deployment/chronos-api -n production
+Verificação esperada: Os pods antigos serão terminados e os novos devem nascer com consumo de memória base (geralmente < 30%).
+
+Cenário B: Pico de Tráfego / Fila Acumulada
+Se o HPA não escalou porque a CPU está baixa, force um escalonamento manual para dividir a carga de memória entre mais réplicas.
+
+Aumentar o número mínimo do HPA temporariamente (ex: para 10):
+
+Bash
+kubectl patch hpa chronos-api -n production -p '{"spec":{"minReplicas":10}}'
+Verificação esperada: O comando kubectl get pods -n production deve mostrar novos pods sendo provisionados. O consumo médio de memória nos pods antigos deve começar a cair em até 3 minutos.
+
+4. Critérios para Escalar (Sênior Team / @chronos-core)
+Se o problema persistir após as tentativas de mitigação, acione o time sênior marcando @chronos-core no canal #oncall-chronos. SLA de resposta: 15min (horário comercial) / 30min (fora do horário).
+
+Escale imediatamente SE:
+
+Você executou o rollout restart e, em menos de 10 minutos, a memória voltou a atingir 85% (Leak severo crítico).
+
+Os logs indicarem que o banco de dados Ledger (Postgres) está inacessível ou recusando conexões (FATAL: too many clients already).
+
+O número de réplicas atingiu o máximo do HPA (12) e a memória de todos os pods continua acima de 85% com degradação de serviço (latência alta ou HTTP 5xx para os clientes).
+
+O Argo CD estiver indicando Out of Sync e bloqueando a subida de novos pods saudáveis.
+
+5. Critérios para Encerrar o Incidente
+O plantonista pode considerar o incidente resolvido e fechar o alerta quando todas as condições abaixo forem atendidas:
+
+O consumo de memória em 100% dos pods do chronos-api estiver estável e abaixo de 60% por pelo menos 15 minutos consecutivos.
+
+O endpoint de /metrics e o painel do Grafana indicarem taxa de erros (HTTP 5xx) zerada.
+
+Não houver pods em status de CrashLoopBackOff ou OOMKilled.
+
+(Se o HPA foi alterado manualmente) O HPA foi revertido para sua configuração original via Argo CD CLI ou via sincronização automática (argocd app sync chronos-api).
+
+Ação Pós-Incidente: Adicione um comentário na thread do Slack informando a resolução e registre um ticket na fila do time @chronos-core sugerindo revisar a configuração do HPA para incluir escalonamento baseado em memória (type: Memory, targetAverageUtilization), a fim de evitar reincidências manuais.

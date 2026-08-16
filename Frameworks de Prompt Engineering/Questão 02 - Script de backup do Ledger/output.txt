@@ -1,0 +1,163 @@
+#!/usr/bin/env bash
+
+# ==============================================================================
+# Script: backup_ledger.sh
+# Finalidade: Realizar dump do PostgreSQL, compactar, enviar ao Amazon S3 e
+#             gerenciar a retenção de 30 dias com log detalhado e controle de erros.
+# ==============================================================================
+
+# ------------------------------------------------------------------------------
+# 1. Configurações de Execução Segura (Strict Mode)
+# ------------------------------------------------------------------------------
+# -e: Aborta a execução imediatamente se algum comando retornar código != 0.
+# -u: Trata variáveis não definidas como erro e interrompe a execução.
+# -o pipefail: Garante que um pipeline (ex: pg_dump | gzip) falhe se o primeiro
+#    comando falhar, mesmo que o último termine com sucesso.
+set -euo pipefail
+
+# ------------------------------------------------------------------------------
+# 2. Definição de Variáveis e Parâmetros
+# ------------------------------------------------------------------------------
+# Parâmetros de Banco de Dados
+export PGHOST="ledger-db.internal.hvt.io"
+export PGPORT="5432"
+export PGDATABASE="ledger_prod"
+export PGUSER="backup_user"
+
+# Parâmetros AWS e Diretórios
+AWS_REGION="us-east-1"
+SECRET_ID="ledger/postgres/backup_user"  # Ajuste para o nome exato do Secret no AWS Secrets Manager
+S3_BUCKET="s3://hvt-ledger-backups"
+S3_PREFIX="database_dumps"              # Prefixo/pasta dentro do bucket
+LOCAL_BACKUP_DIR="/var/backups/ledger"
+LOG_FILE="/var/log/ledger-backup.log"
+RETENTION_DAYS=30
+
+# Nomenclatura e Metadados do Arquivo
+TIMESTAMP=$(date +"%Y%m%d_%H%M%S")
+BACKUP_FILENAME="ledger_prod_${TIMESTAMP}.sql.gz"
+LOCAL_BACKUP_PATH="${LOCAL_BACKUP_DIR}/${BACKUP_FILENAME}"
+
+# ------------------------------------------------------------------------------
+# 3. Funções Utilitárias e Logs
+# ------------------------------------------------------------------------------
+log() {
+    # Imprime com data/hora UTC e redireciona tanto para stdout quanto para o arquivo de log
+    local message="$1"
+    local log_time
+    log_time=$(date -u +"%Y-%m-%dT%H:%M:%SZ")
+    echo "[${log_time}] ${message}" | tee -a "${LOG_FILE}"
+}
+
+cleanup() {
+    # Garante que arquivos temporários locais não consumam espaço caso ocorra erro
+    local exit_code=$?
+    if [[ -f "${LOCAL_BACKUP_PATH}" ]]; then
+        log "INFO: Removendo arquivo local temporário (${LOCAL_BACKUP_PATH})..."
+        rm -f "${LOCAL_BACKUP_PATH}"
+    fi
+
+    if [[ ${exit_code} -ne 0 ]]; then
+        log "ERRO: O backup falhou com código de saída ${exit_code}."
+    else
+        log "SUCESSO: Rotina de backup e expurgo concluída com êxito."
+    fi
+    exit ${exit_code}
+}
+
+# Registra a função cleanup para executar sempre na saída (EXIT, interrupção ou erro)
+trap cleanup EXIT
+
+# ------------------------------------------------------------------------------
+# 4. Pré-validações de Ambiente
+# ------------------------------------------------------------------------------
+# Cria os diretórios necessários caso não existam
+mkdir -p "${LOCAL_BACKUP_DIR}"
+touch "${LOG_FILE}"
+
+log "================ INÍCIO DA ROTINA DE BACKUP ================"
+
+# ------------------------------------------------------------------------------
+# 5. Obtenção da Senha via AWS Secrets Manager (IAM Role)
+# ------------------------------------------------------------------------------
+log "INFO: Obtendo credencial do banco via AWS Secrets Manager..."
+# Assume-se que o segredo armazena a senha em texto simples ou JSON chaveada como 'password'
+PGPASSWORD=$(aws secretsmanager get-secret-value \
+    --region "${AWS_REGION}" \
+    --secret-id "${SECRET_ID}" \
+    --query 'SecretString' \
+    --output text 2>> "${LOG_FILE}")
+
+# Se o segredo for um JSON (ex: {"password":"abc"}), faça o parse via jq:
+# PGPASSWORD=$(echo "${PGPASSWORD}" | jq -r '.password // .PGPASSWORD // .')
+
+export PGPASSWORD
+
+if [[ -z "${PGPASSWORD}" ]]; then
+    log "ERRO: Falha ao carregar a senha do PostgreSQL do Secrets Manager."
+    exit 1
+fi
+
+# ------------------------------------------------------------------------------
+# 6. Execução do Dump e Compactação
+# ------------------------------------------------------------------------------
+log "INFO: Iniciando pg_dump para ${PGHOST}:${PGPORT}/${PGDATABASE}..."
+
+# Executa o pg_dump em formato texto limpo e compacta via gzip diretamente em disco
+# --no-owner e --no-privileges facilitam restauração em instâncias isoladas
+# --clean inclui comandos DROP antes do CREATE
+pg_dump \
+    --host="${PGHOST}" \
+    --port="${PGPORT}" \
+    --username="${PGUSER}" \
+    --dbname="${PGDATABASE}" \
+    --format=plain \
+    --no-owner \
+    --no-privileges \
+    --clean \
+    --if-exists \
+    | gzip -9 > "${LOCAL_BACKUP_PATH}"
+
+FILE_SIZE=$(du -h "${LOCAL_BACKUP_PATH}" | awk '{print $1}')
+log "INFO: Dump e compactação finalizados com sucesso. Tamanho: ${FILE_SIZE}."
+
+# ------------------------------------------------------------------------------
+# 7. Upload para o AWS S3
+# ------------------------------------------------------------------------------
+S3_TARGET_URI="${S3_BUCKET}/${S3_PREFIX}/${BACKUP_FILENAME}"
+log "INFO: Fazendo upload do backup para ${S3_TARGET_URI}..."
+
+aws s3 cp "${LOCAL_BACKUP_PATH}" "${S3_TARGET_URI}" \
+    --region "${AWS_REGION}" \
+    --storage-class STANDARD_IA \
+    >> "${LOG_FILE}" 2>&1
+
+log "INFO: Upload para o S3 concluído."
+
+# ------------------------------------------------------------------------------
+# 8. Política de Retenção no S3 (Remover backups > 30 dias)
+# ------------------------------------------------------------------------------
+log "INFO: Verificando e removendo backups no S3 mais antigos que ${RETENTION_DAYS} dias..."
+
+# Calcula o timestamp de corte (30 dias atrás em formato epoch/segundos)
+CUTOFF_EPOCH=$(date -d "${RETENTION_DAYS} days ago" +%s)
+
+# Lista os objetos do bucket sob o prefixo e filtra por LastModified
+aws s3api list-objects-v2 \
+    --bucket "hvt-ledger-backups" \
+    --prefix "${S3_PREFIX}/" \
+    --region "${AWS_REGION}" \
+    --query 'Contents[?Size > `0`].[Key, LastModified]' \
+    --output text | while read -r obj_key obj_date; do
+        if [[ -n "${obj_key}" && -n "${obj_date}" ]]; then
+            obj_epoch=$(date -d "${obj_date}" +%s)
+            
+            # Se a data de modificação for anterior ao corte, deleta o objeto
+            if [[ ${obj_epoch} -lt ${CUTOFF_EPOCH} ]]; then
+                log "INFO: Removendo backup expirado no S3: ${obj_key} (Criado em: ${obj_date})"
+                aws s3 rm "s3://hvt-ledger-backups/${obj_key}" --region "${AWS_REGION}" >> "${LOG_FILE}" 2>&1
+            fi
+        fi
+done
+
+log "INFO: Limpeza de retenção concluída."

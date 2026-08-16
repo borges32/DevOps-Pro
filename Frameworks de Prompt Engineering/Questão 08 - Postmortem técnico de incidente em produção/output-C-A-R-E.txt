@@ -1,0 +1,8 @@
+**Diagnóstico Rápido:**
+O aumento de tráfego (1200 para 2650 req/s) acionou o HPA até o limite de 12 pods. Como cada pod está configurado com um pool de 20 conexões (`max=20`), a demanda atingiu exatamente 240 conexões ativas, saturando 96% da capacidade máxima do RDS (240/250 conexões). A combinação do novo endpoint batch com a redução agressiva do timeout de query para 2s (v2.48.0) causou esgotamento do pool local (147 requisições em espera por pod), disparo em cascata de timeouts e abertura do circuit breaker (87% de erro), acumulando 50.127 mensagens na fila.
+
+**Ação Recomendada:**
+- **Recomendação**: Rollback imediato da `chronos-api` para a versão `v2.47.0` via Argo CD.
+- **Justificativa de Risco**: Escalar a instância do RDS durante o pico de tráfego exige failover ou modificação de parâmetros com risco real de downtime/quedas de conexão ativas, além de demorar de 10 a 15 minutos. O rollback para a v2.47.0 é executado em segundos via rolling update sem indisponibilidade, restaura o timeout seguro de 5s do Ledger e elimina a carga do novo endpoint batch que está sobrecarregando o banco.
+- **Passo 1 (Execução)**: No Argo CD, realizar o rollback/override do commit para a tag `v2.47.0` na aplicação `chronos-api` (ou executar `argocd app set chronos-api --helm-set image.tag=v2.47.0 && argocd app sync chronos-api`).
+- **Passo 2 (Validação)**: Monitorar o fechamento do circuit breaker (`ledger-client`), a redução da latência p99 para < 500ms, queda das conexões RDS abaixo de 180 e o dreno do lag da fila do Reactor (redução dos 50k acumulados).

@@ -1,0 +1,107 @@
+Aqui estão os manifestos modernizados. Para resolver a questão das senhas em texto plano, dividi a configuração em dois arquivos: um Secret (para armazenar as credenciais de forma segura e encodada) e o Deployment atualizado com todas as melhores práticas solicitadas.
+
+1. Secret Manifest (secret.yaml)
+Este manifesto remove as credenciais do seu Deployment. (Nota: no Kubernetes, os dados no tipo Secret precisam estar em base64. Aqui usamos stringData que faz o encode automático para base64 ao ser aplicado na API).
+
+apiVersion: v1
+kind: Secret
+metadata:
+  name: chronos-api-secrets
+  namespace: production
+type: Opaque
+stringData:
+  DB_PASSWORD: "P@ssw0rd2023!"
+  JWT_SECRET: "hvt-jwt-prod-secret"
+
+2. Deployment Manifest Modernizado (deployment.yaml)
+
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: chronos-api
+  namespace: production
+  labels:
+    app: chronos-api
+spec:
+  replicas: 3 # Alta disponibilidade (alterado de 1 para 3)
+  selector:
+    matchLabels:
+      app: chronos-api
+  template:
+    metadata:
+      labels:
+        app: chronos-api
+    spec:
+      # Configuração de segurança a nível de Pod
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 1000
+        fsGroup: 2000
+      containers:
+      - name: api
+        image: chronos-api:v1.2.0 # Imagem versionada (removido o :latest)
+        imagePullPolicy: IfNotPresent
+        ports:
+        - containerPort: 8080
+        
+        # Configuração de segurança a nível de Container
+        securityContext:
+          allowPrivilegeEscalation: false
+          readOnlyRootFilesystem: true
+          capabilities:
+            drop:
+              - ALL
+              
+        # Referência segura aos Secrets
+        env:
+        - name: DB_PASSWORD
+          valueFrom:
+            secretKeyRef:
+              name: chronos-api-secrets
+              key: DB_PASSWORD
+        - name: JWT_SECRET
+          valueFrom:
+            secretKeyRef:
+              name: chronos-api-secrets
+              key: JWT_SECRET
+              
+        # Limites e requisições de recursos
+        resources:
+          requests:
+            cpu: "250m"
+            memory: "256Mi"
+          limits:
+            cpu: "500m"
+            memory: "512Mi"
+            
+        # Liveness Probe: Reinicia o pod se a aplicação travar
+        livenessProbe:
+          httpGet:
+            path: /health/live
+            port: 8080
+          initialDelaySeconds: 15
+          periodSeconds: 20
+          failureThreshold: 3
+          
+        # Readiness Probe: Remove o pod do LoadBalancer/Service se não estiver pronto para receber tráfego
+        readinessProbe:
+          httpGet:
+            path: /health/ready
+            port: 8080
+          initialDelaySeconds: 5
+          periodSeconds: 10
+          failureThreshold: 3
+
+
+O que mudou e por quê:
+Alta Disponibilidade: O campo replicas foi alterado de 1 para 3.
+
+Imagem Versionada: Substituímos a tag latest por uma tag de versão específica (v1.2.0), garantindo previsibilidade nos deploys e facilidade de rollback.
+
+Gestão de Secrets: As variáveis de ambiente agora puxam os dados utilizando valueFrom: secretKeyRef, apontando para o manifesto do Secret.
+
+Recursos (Requests/Limits): O Kubelet agora sabe o mínimo que a aplicação precisa para rodar (requests) e o limite máximo para evitar que ela consuma todos os recursos do nó (limits).
+
+Probes: Foram adicionadas checagens HTTP para verificar se o pod está vivo (livenessProbe) e pronto para receber requisições de clientes (readinessProbe). (Obs: adapte as rotas /health/live e /health/ready de acordo com as rotas reais da sua aplicação).
+
+Security Context (Não-Root): Adicionado runAsNonRoot: true atrelado ao usuário 1000. Também foram removidas todas as capabilities do kernel (drop: ALL) e o sistema de arquivos base foi configurado como somente leitura (readOnlyRootFilesystem: true) como camada de proteção extra contra invasões.          

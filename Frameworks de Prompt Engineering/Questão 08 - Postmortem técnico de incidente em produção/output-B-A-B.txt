@@ -1,0 +1,129 @@
+# Relatório Técnico de Incidente & Plano de Resposta Emergencial (Bridge)
+**Serviço Alvo:** `chronos-api` / Ecossistema Ledger & Reactor  
+**Incidente:** P1 - Degradação Crítica de Produção Pós-Deploy v2.48.0  
+**Data/Hora do Incidente:** 14:20 UTC  
+**Tempo Limite para Decisão:** 20 minutos  
+**Destinatário:** Doc Brown & Equipe de Resposta a Incidentes (SRE / Engenharia)  
+**Autor:** Arquiteto de Sistemas & SRE Lead  
+
+---
+
+## 1. Sumário Executivo: Diagnóstico e Decisão Imediata
+
+* **Diagnóstico Resumido:** O deploy da versão `v2.48.0` introduziu um novo endpoint de alto consumo (`POST /v2/transactions/batch`), refatoração na biblioteca cliente do Ledger e redução agressiva do timeout de 5s para 2s. Sob pico de carga (1.200 → 2.650 req/s), o cluster escalou horizontalmente até o teto (12 pods). A topologia saturou o limite de conexões do RDS Postgres ($12 	imes 20 = 240 / 250$), gerando esgotamento de pool, filas de 147 threads/pod, timeouts prematuros (2s), circuit breaker aberto (87%) e represamento massivo de 50.127 mensagens no Reactor com lag de 18 min.
+* **Decisão Recomendada:** **ROLLBACK IMEDIATO PARA A v2.47.0**.
+* **Tempo Estimado de Recuperação:** 6 a 8 minutos para estabilização de latência/erros da API; 15 a 20 minutos para drenagem completa da fila do Reactor.
+
+---
+
+## 2. Análise Técnica e Matemática da Causa Primária
+
+### 2.1. A Dinâmica da Saturação do RDS e Conexões
+* **Capacidade do RDS:** O banco de dados Postgres no RDS possui `max_connections = 250`. Com 250 conexões no total, há uma reserva de ~10 conexões para superusuários/admin/telemetria, restando 240 utilizáveis para a aplicação.
+* **Configuração da Aplicação:** Cada réplica da `chronos-api` foi configurada com `max_connections = 20`.
+* **Saturação Estrutural com HPA:**
+  $$	ext{Conexões Totais da Aplicação} = N_{	ext{pods}} 	imes 	ext{Pool}_{	ext{max}} = 12 	imes 20 = 240$$
+  Ao atingir o teto de 12 réplicas pelo HPA, a aplicação consome **100% da capacidade utilizável do RDS**. Qualquer tentativa de reconexão transitória, health check ou worker secundário resulta em `FATAL: remaining connection slots are reserved for non-replication superuser connections` ou starvation no nível de driver.
+
+### 2.2. Modelação Matemática do Gargalo (Little's Law & Fila M/M/c)
+Pela **Lei de Little** aplicada à concorrência interna do pool:
+$$L = \lambda 	imes W$$
+Onde:
+* $\lambda$ = Taxa de chegada por pod: $rac{2.650 	ext{ req/s}}{12 	ext{ pods}}  pprox 220,83 	ext{ req/s por pod}$.
+* Se a query de batch/transação levar em média $W_{	ext{service}} = 150	ext{ms} = 0,15	ext{s}$, a quantidade de conexões ocupadas simultâneas necessária seria:
+  $$L = 220,83 	imes 0,15  pprox 33,12 	ext{ conexões por pod}$$
+* Como o pool do pod está fixado em $	ext{Pool}_{	ext{max}} = 20$, a capacidade máxima de throughput com tempo de serviço de 150ms é:
+  $$\lambda_{	ext{max}} = rac{20}{0,15	ext{s}}  pprox 133,33 	ext{ req/s por pod}$$
+* Sob demanda de $220,83	ext{ req/s}$, há um déficit de processamento de quase **40%**, gerando acumulação forçada em fila de espera ($W_q$).
+* O tempo total de espera na thread pool cresce exponencialmente:
+  $$W_{	ext{total}} = W_q + W_{	ext{service}}$$
+* Quando $W_{	ext{total}} > 2.000	ext{ms}$ (novo timeout reduzido), as queries sofrem `context deadline exceeded` exatamente aos 2s.
+
+### 2.3. O Efeito Cascata e o "Death Spiral" do Timeout Reduzido
+1. **Redução do Timeout (5s → 2s):** Em queries complexas do novo endpoint `POST /v2/transactions/batch`, o tempo de fila + execução ultrapassa 2s. A aplicação cancela o contexto no lado cliente, mas a query muitas vezes continua em processamento no PostgreSQL (consumindo I/O e CPU do RDS) até que o cancelamento seja propagado pelo socket.
+2. **Amplificação por Retry & Batch:** Clientes que recebem timeout/erro reenviam batches pesados, aumentando a taxa de chegada ($\lambda$) e a contenção no Postgres.
+3. **Abertura do Circuit Breaker (87%):** Como a taxa de falha excedeu o threshold de 50%, o circuit-breaker abriu, rejeitando fast-fail e redirecionando/abortando processamentos que alimentam o Reactor.
+4. **Acúmulo no Reactor:** Sem confirmações e com falhas em cadeia, o Reactor passa a reter e acumular mensagens (50.127 mensagens, $+800	ext{/min}$, lag de 18 min).
+
+---
+
+## 3. Plano de Contingência de 20 Minutos: Análise Comparativa
+
+| Critério de Decisão | Opção A: Scaling Emergencial (RDS/HPA) | Opção B: Rollback para v2.47.0 (Recomendada) |
+| :--- | :--- | :--- |
+| **Tempo de Execução** | 15 a 35 min (modificação de instância RDS com downtime ou failover) | **3 a 5 min** (`kubectl rollout undo`) |
+| **Risco Operacional** | **Crítico**: Alterar `max_connections` no RDS pode exigir restart; escalar CPU/RAM do RDS causa failover de 60-120s com perda de transações em voo. | **Baixo/Mínimo**: v2.47.0 é uma versão testada e estável em produção. |
+| **Resolução da Causa Raiz** | Não resolve os bugs do novo endpoint batch nem a refatoração do driver/pool (`psycopg 3.2.0`). | Elimina o tráfego do endpoint batch, restaura o timeout estável (5s) e o pool validado. |
+| **Impacto no Reactor** | Reactor continuaria recebendo erros do circuit breaker durante a manutenção do banco. | Libera imediatamente a taxa de vazão para o Reactor voltar a consumir as mensagens sem circuit breaker aberto. |
+| **Veredito** | ❌ **REJEITADO** (Inviável no prazo de 20 min) | ✅ **APROVADO & PRIORITÁRIO** |
+
+---
+
+## 4. Procedimento Operacional Passo a Passo (Runbook de Mitigação)
+
+```
+[14:25 UTC - Decisão] ──> [14:26 Rollback K8s] ──> [14:30 Validação Pods] ──> [14:32 Drenagem Reactor] ──> [14:45 Estabilização SLA]
+```
+
+### Passo 1: Executar o Rollback Imediato (Minuto 0 ao 3)
+Executar o rollback do Deployment da `chronos-api` para a revisão anterior estável (v2.47.0).
+
+```bash
+# 1.1 Iniciar o rollback para a versão estável anterior
+kubectl rollout undo deployment/chronos-api -n production
+
+# 1.2 Monitorar o status do rollout em tempo real
+kubectl rollout status deployment/chronos-api -n production --timeout=180s
+
+# 1.3 Verificar a imagem ativa nos pods
+kubectl get deployment chronos-api -n production -o jsonpath='{.spec.template.spec.containers[*].image}'
+```
+
+### Passo 2: Limpeza de Conexões Travadas no PostgreSQL (Minuto 3 ao 5)
+Para liberar os slots do pool do RDS instantaneamente sem reiniciar a base:
+
+```sql
+-- Executar via console administrative RDS / psql bastion:
+-- Finaliza queries ativas com mais de 30 segundos presas
+SELECT pg_terminate_backend(pid) 
+FROM pg_stat_activity 
+WHERE datname = 'ledger' 
+  AND state != 'idle' 
+  AND query_start < NOW() - INTERVAL '30 seconds'
+  AND pid <> pg_backend_pid();
+```
+
+### Passo 3: Fechamento / Reset do Circuit Breaker & Monitoramento do Reactor (Minuto 5 ao 10)
+Com o tráfego regularizado na v2.47.0:
+1. Os pods recém-criados sobem com os pools zerados e o circuit breaker no estado `CLOSED`.
+2. Escalar temporariamente os workers do Reactor para acelerar o dreno das 50.127 mensagens:
+```bash
+# Escalar temporariamente os consumidores do Reactor para drenagem acelerada
+kubectl scale deployment/reactor-worker -n production --replicas=16
+```
+3. Acompanhar a redução do backlog:
+   * Taxa de consumo esperada com 16 workers: $\sim 4.500	ext{ msgs/min}$.
+   * Tempo estimado de dreno: $rac{50.127}{4.500 - 800}  pprox 13,5	ext{ minutos}$.
+
+### Passo 4: Critérios de Saída e Verificação de Saúde (Minuto 10 ao 20)
+Verificar se os indicadores de saúde retornaram aos limites contratuais (SLA):
+* [ ] **Latência p99:** $< 500	ext{ms}$
+* [ ] **Taxa de Erro HTTP:** $< 0.1\%$
+* [ ] **Conexões RDS:** $< 140 / 250$ (margem de segurança $> 40\%$)
+* [ ] **Reactor Lag:** $< 1	ext{ minuto}$ (fila $< 500	ext{ mensagens}$)
+* [ ] **Circuit Breaker:** 100% `CLOSED`
+
+---
+
+## 5. Plano de Ação Pós-Incidente (Prevenção e Robustez Estrutural)
+
+1. **Adoção de Connection Pooler Centralizado (PgBouncer / AWS RDS Proxy):**
+   * Desacoplar as conexões dos pods das conexões do banco de dados. Um PgBouncer em modo `transaction` permite 50+ pods compartilhando 60 conexões reais no PostgreSQL.
+2. **Revisão da Configuração do HPA & Limites de Conexão:**
+   * Regra de dimensionamento: $(	ext{Max Replicas} 	imes 	ext{Pool Size}) \le 0.70 	imes 	ext{RDS Max Connections}$.
+3. **Otimização do `POST /v2/transactions/batch`:**
+   * Utilizar inserção em lote (`execute_values` ou `COPY`) em vez de múltiplas queries individuais por transação.
+4. **Adequação de Timeouts e Cancelamento:**
+   * Reavaliar o timeout de 2s para operações em lote ou segregá-lo em endpoints assíncronos via fila.
+5. **Rollout Gradual (Canary Deployments):**
+   * Configurar estratégia de Canary (1 pod com v2.48.0 recebendo 5% de tráfego) para validar pools antes da migração global.

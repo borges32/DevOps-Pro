@@ -1,0 +1,47 @@
+# Relatório Técnico de Incidente: chronos-api
+
+**Destinatário:** Doc Brown (Diretor de Tecnologia)  
+**Autor:** Equipe de SRE / Sistemas Distribuídos  
+**Data:** 16 de Agosto de 2026  
+**Status:** Crítico / Em Andamento  
+
+---
+
+## 1. Diagnóstico Técnico (Causa Raiz)
+
+A degradação crítica observada no serviço `chronos-api` (latência p99 saltando de 420ms para 8100ms e taxa de erros subindo para 11.7%) decorre de um **esgotamento em cascata do pool de conexões e saturação do banco de dados (RDS Connection Starvation)**, induzido pelas alterações implementadas no deploy **v2.48.0**:
+
+### Evidências Matemáticas e Operacionais
+* **Dimensionamento Limítrofe do Pool:**
+  $$\text{Demanda Máxima de Conexões} = 12 \text{ pods} \times 20 \text{ conexões/pool} = 240 \text{ conexões}$$
+  O limite configurado no RDS é de **250 conexões**. O cluster atingiu exatamente **240/250 conexões ativas** ($96\%$ de saturação estrita), deixando margem zero para conexões administrativas, replicação ou queries concorrentes.
+* **Sobrecarga via Batch e Nova Lib de Conexões:** A introdução do endpoint `POST /v2/transactions/batch` somada à migração da biblioteca interna de pool reteve as conexões ativas por intervalos mais longos durante o aumento de carga ($1200 \to 2650 \text{ req/s}$).
+* **Efeito Cascata de Timeouts Prematuros:** A redução agressiva do timeout de query ($5\text{s} \to 2\text{s}$) abortou prematuramente consultas em processamento (`query timeout after 2000ms`). Com isso, os pods acumularam $147$ threads em espera (`waiting=147`), forçando a abertura do circuit breaker ($87\% > 50\%$ de threshold) e gerando o colapso do consumidor do Reactor ($50.127$ mensagens represadas com lag de $18 \text{ min}$).
+
+---
+
+## 2. Análise de Alternativas
+
+| Critério | Alternativa A: Rollback (v2.48.0 $\to$ v2.47.0) | Alternativa B: Scaling Emergencial (RDS e Pool) |
+| :--- | :--- | :--- |
+| **Descrição** | Reverter a versão da aplicação no cluster Kubernetes para a versão v2.47.0. | Alterar o `max_connections` / classe da instância no RDS e aumentar o tamanho do pool nos pods. |
+| **Prós** | • Restaura imediatamente o timeout estável de $5\text{s}$ e a gestão anterior de pool.<br>• Remove a rota de batch instável que gerou o starvation.<br>• Solução comprovada e determinística. | • Mantém as novas funcionalidades ativas.<br>• Expande temporariamente o limite de conexões aceitas pelo banco. |
+| **Contras** | • Interrompe temporariamente o recurso de transações em lote. | • Não resolve o leak/contenção da nova lib nem o timeout de $2\text{s}$.<br>• Requer restart dos 12 pods após reconfiguração. |
+| **Tempo Estimado** | **~3 a 5 minutos** | **~15 a 25 minutos** |
+| **Riscos** | **Baixo:** Procedimento operacional padrão de rollback via HPA/Deployment sem impacto estrutural no banco. | **Crítico:** Modificação de instância RDS e Parameter Group pode exigir reboot do banco, causando indisponibilidade total ($100\%$ de erro) no pico. |
+
+---
+
+## 3. Recomendação Final
+
+**Decisão:** **Executar o Rollback Imediato para a v2.47.0 (Alternativa A).**
+
+### Plano de Ação Imediato (Mitigação do Incidente)
+1. **Rollback Imediato (T+0 min):** Executar `kubectl rollout undo deployment/chronos-api` para retornar à versão estável `v2.47.0`.
+2. **Normalização do Pool:** A versão v2.47.0 restabelecerá o timeout seguro de $5\text{s}$, permitindo que as queries finalizem sem aborts artificiais, fechando o circuit breaker e drenando a fila do Reactor ($50.127$ mensagens).
+3. **Monitoramento:** Acompanhar até que o p99 retorne a $< 500\text{ms}$ e a taxa de erros caia para $< 0.5\%$.
+
+### Ações Corretivas Pós-Incidente
+* **Implementação de PgBouncer / RDS Proxy:** Desacoplar as conexões dos pods do limite físico do PostgreSQL antes de reintroduzir o batch processing.
+* **Governança de Capacidade (HPA vs. RDS):** Estabelecer regra rígida onde $\text{max\_replicas} \times \text{pool\_size} \le 70\% \text{ de max\_connections}$.
+* **Revisão de Código:** Auditar o bump do `psycopg 3.2.0` e otimizar queries em lote com transações não bloqueantes.

@@ -1,0 +1,149 @@
+Aqui está o módulo Terraform completo, desenvolvido com as melhores práticas atuais do provedor AWS (onde as configurações do S3 são recursos independentes) e aderente 100% ao padrão interno de IaC da sua empresa.
+
+Estrutura do Módulo
+O módulo será composto pelos seguintes arquivos:
+
+variables.tf: Definição das entradas com tipos e descrições.
+
+main.tf: Lógica principal, provisionamento e aplicação de tags/prefixos.
+
+outputs.tf: Retorno de dados úteis para quem consumir o módulo.
+
+1. variables.tf
+
+variable "bucket_name" {
+  description = "Nome base do bucket S3. O prefixo 'hvt-' será adicionado automaticamente pelo módulo."
+  type        = string
+}
+
+variable "environment" {
+  description = "Nome do ambiente (dev, staging, production)"
+  type        = string
+}
+
+variable "owner" {
+  description = "Time, squad ou pessoa responsável pelo recurso"
+  type        = string
+}
+
+variable "cost_center" {
+  description = "Centro de custo para fins de bilhetagem"
+  type        = string
+}
+
+variable "target_log_bucket" {
+  description = "ID (nome) do bucket S3 de destino onde os logs de acesso serão armazenados"
+  type        = string
+}
+
+variable "target_log_prefix" {
+  description = "Prefixo/pasta no bucket de logs para organizar os arquivos"
+  type        = string
+  default     = "logs/"
+}
+
+2. main.tf
+locals {
+  common_tags = {
+    Owner       = var.owner
+    CostCenter  = var.cost_center
+    Environment = var.environment
+  }
+  
+  # Garante a padronização hvt- no nome do bucket
+  bucket_full_name = "hvt-${var.bucket_name}-${var.environment}"
+}
+
+# -----------------------------------------------------------------------------
+# Criação do Bucket S3
+# -----------------------------------------------------------------------------
+resource "aws_s3_bucket" "this" {
+  bucket = local.bucket_full_name
+
+  tags = merge(local.common_tags, {
+    Name = local.bucket_full_name
+  })
+}
+
+# -----------------------------------------------------------------------------
+# Versionamento
+# -----------------------------------------------------------------------------
+resource "aws_s3_bucket_versioning" "this" {
+  bucket = aws_s3_bucket.this.id
+
+  versioning_configuration {
+    status = "Enabled"
+  }
+}
+
+# -----------------------------------------------------------------------------
+# Criptografia (SSE-S3 mínimo)
+# -----------------------------------------------------------------------------
+resource "aws_s3_bucket_server_side_encryption_configuration" "this" {
+  bucket = aws_s3_bucket.this.id
+
+  rule {
+    apply_server_side_encryption_by_default {
+      sse_algorithm = "AES256"
+    }
+  }
+}
+
+# -----------------------------------------------------------------------------
+# Bloqueio Total de Acesso Público (Block Public Access)
+# -----------------------------------------------------------------------------
+resource "aws_s3_bucket_public_access_block" "this" {
+  bucket = aws_s3_bucket.this.id
+
+  block_public_acls       = true
+  block_public_policy     = true
+  ignore_public_acls      = true
+  restrict_public_buckets = true
+}
+
+# -----------------------------------------------------------------------------
+# Configuração de Logging de Acesso
+# -----------------------------------------------------------------------------
+resource "aws_s3_bucket_logging" "this" {
+  bucket = aws_s3_bucket.this.id
+
+  target_bucket = var.target_log_bucket
+  target_prefix = var.target_log_prefix
+}
+
+3. outputs.tf
+
+output "bucket_id" {
+  description = "O nome do bucket S3 criado"
+  value       = aws_s3_bucket.this.id
+}
+
+output "bucket_arn" {
+  description = "O ARN do bucket S3 criado"
+  value       = aws_s3_bucket.this.arn
+}
+
+output "bucket_domain_name" {
+  description = "O FQDN do bucket (ex: hvt-meu-bucket-dev.s3.amazonaws.com)"
+  value       = aws_s3_bucket.this.bucket_regional_domain_name
+}
+
+Exemplo de Uso (Consumer)
+Para que os times da empresa possam utilizar este módulo com facilidade, recomendo incluir um README.md no repositório do módulo com o seguinte bloco de código:
+
+module "s3_arquivos_financeiros" {
+  # Ajustar o source para o caminho local ou repositório Git onde o módulo está hospedado
+  source = "git::https://github.com/sua-empresa/terraform-aws-s3-padrao.git?ref=v1.0.0"
+
+  # Nomenclatura (Será criado como: hvt-arquivos-financeiros-production)
+  bucket_name = "arquivos-financeiros"
+  environment = "production"
+
+  # Tags obrigatórias
+  owner       = "time-financeiro"
+  cost_center = "cc-998877"
+
+  # Configuração de Logs
+  target_log_bucket = "hvt-central-logs-s3-production" # Bucket central de logs da empresa
+  target_log_prefix = "arquivos-financeiros-logs/"
+}

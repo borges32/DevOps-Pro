@@ -1,0 +1,60 @@
+# ==============================================================================
+# ESTÁGIO 1: Builder
+# Objetivo: Instalar dependências e compilar pacotes necessários sem poluir
+# a imagem final com ferramentas de build e cache desnecessário.
+# ==============================================================================
+FROM python:3.11-slim AS builder
+
+# Evita que o Python gere arquivos .pyc no disco e força saída direta (sem buffer)
+ENV PYTHONDONTWRITEBYTECODE=1 \
+    PYTHONUNBUFFERED=1
+
+# Define o diretório de trabalho temporário de compilação
+WORKDIR /build
+
+# Cria um ambiente virtual dedicado para isolar os pacotes
+RUN python -m venv /opt/venv
+ENV PATH="/opt/venv/bin:$PATH"
+
+# Copia apenas o requirements.txt para aproveitar o cache de camadas do Docker
+COPY requirements.txt .
+
+# Atualiza o pip e instala as dependências no virtualenv
+# A flag --no-cache-dir reduz o uso de disco ao não salvar caches temporários do pip
+RUN pip install --no-cache-dir --upgrade pip && \
+    pip install --no-cache-dir -r requirements.txt
+
+
+# ==============================================================================
+# ESTÁGIO 2: Final / Runtime
+# Objetivo: Imagem final enxuta contendo apenas o runtime do Python, o venv pronto
+# e o código da aplicação, rodando com usuário non-root.
+# ==============================================================================
+FROM python:3.11-slim AS runner
+
+# Garante saída de logs direta para o stdout/stderr do container
+ENV PYTHONDONTWRITEBYTECODE=1 \
+    PYTHONUNBUFFERED=1 \
+    PATH="/opt/venv/bin:$PATH"
+
+# Cria um usuário e grupo não privilegiados para execução segura da aplicação
+RUN groupadd -r appgroup && useradd -r -g appgroup -d /app appuser
+
+# Define o diretório de trabalho da aplicação
+WORKDIR /app
+
+# Copia o virtualenv pronto e compilado do estágio builder
+COPY --from=builder /opt/venv /opt/venv
+
+# Copia o código da aplicação definindo o usuário proprietário (non-root)
+# Nota: Diretório 'tests/' pode ser omitido via .dockerignore
+COPY --chown=appuser:appgroup . /app
+
+# Altera para o usuário sem privilégios antes de iniciar o processo
+USER appuser
+
+# Documenta a porta em que a aplicação escutará
+EXPOSE 8080
+
+# Comando de inicialização usando o Gunicorn em formato exec (JSON array)
+CMD ["gunicorn", "--bind", "0.0.0.0:8080", "--workers", "4", "app:app"]

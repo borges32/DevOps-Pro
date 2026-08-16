@@ -1,0 +1,121 @@
+# Runbook Operacional Pós-Mortem Técnico — Incidente SEV1 (chronos-api)
+
+**Data do Incidente:** 16 de Agosto de 2026  
+**Severidade:** SEV1  
+**Serviço Afetado:** chronos-api (EKS / PostgreSQL RDS / Reactor Queue)  
+**Status:** Resolvido / Em Mitigação (Rollback executado)
+
+---
+
+## 1. Diagnóstico Técnico e Análise de Causa Raiz
+
+### 1.1 Correlação Temporal do Incidente (Métricas Beacon)
+
+A degradação crítica teve início evidente entre **14:00 UTC e 14:10 UTC**, transicionando rapidamente de uma saturação linear de tráfego para uma falha sistêmica em cascata:
+
+* **13:30 – 14:00 UTC (Saturação Linear):**  
+  O tráfego aumentou de 1.200 para 1.780 req/s (+48%). A latência acompanhou a demanda subindo de 420ms para 780ms, mantendo a taxa de erro residual em 0.8%.
+* **14:00 – 14:10 UTC (Ponto de Inflexão e Degradação Acelerada):**  
+  A taxa de erro subiu **5.6x** (de 0.8% para 4.5%) e a latência média triplicou (**3.07x**, atingindo 2.400ms).
+* **14:10 – 14:20 UTC (Falha em Cascata e Circuit Breaker):**  
+  A latência colapsou para 8.100ms e a taxa de erro atingiu 11.7%, disparando o `circuit-breaker` (87% de falha vs threshold de 50%) e represando mais de 50.000 mensagens na fila Reactor.
+
+---
+
+### 1.2 Análise Matemática de Saturação de Conexões
+
+* **Demanda Máxima Teórica dos Pods:**
+  $$\text{Conexões Máximas da API} = 12 \text{ pods} \times 20 \text{ conexões/pool} = 240 \text{ conexões}$$
+* **Saturação Física do PostgreSQL (RDS):**
+  * **Limite Máximo do RDS:** 250 conexões.
+  * **Conexões Ocupadas pelos Pods:** 240 conexões.
+  * **Conexões Livres Restantes:** $250 - 240 = 10$ conexões (insuficientes para absorver conexões administrativas, processos de background do RDS, métricas e replicação).
+* **Mecanismo de Exaustão Interna:**  
+  Como o RDS operava no limite máximo absoluto de 240/250 conexões ativas, as threads das requisições na API ficaram enfileiradas esperando liberação no pool interno (`waiting=147`, `max=20, active=20`), gerando exaustão de pool local e saturação completa no banco simultaneamente.
+
+---
+
+### 1.3 Dinâmica Sinérgica das Alterações (Deploy v2.48.0)
+
+Quatro fatores na release **v2.48.0** atuaram em sinergia destrutiva:
+
+1. **Endpoint `POST /v2/transactions/batch`:** Operações em lote retiveram as conexões abertas no pool por períodos significativamente mais longos durante alta carga concorrente.
+2. **Redução Agressiva do Timeout (5s $\rightarrow$ 2s):** Sob carga de 1.780+ req/s, queries concorrentes que demoravam 2.1s para responder foram abortadas prematuramente (`query timeout after 2000ms`). Isso provocou cancelamentos abruptos no Postgres, rollbacks desnecessários e retries imediatos pelos clients, gerando um efeito *thundering herd*.
+3. **Refatoração do Pool + Upgrade `psycopg 3.2.0`:** A nova lib de pool lidou de forma ineficiente com a contenção sob concorrência assimétrica, gerando travamento no starvation limit dos 20 slots por réplica.
+4. **Disparo do Circuit Breaker & Efeito Cascata:** O esgotamento dos pools e as taxas elevadas de erro abriram o circuit-breaker (`87%`), travando a publicação no Reactor e acumulando 50.127 mensagens (consumer lag de 18 min, crescendo a ~800 msg/min).
+
+---
+
+## 2. Avaliação de Mitigação: Comparativo de Abordagens
+
+| Dimensão | Alternativa 1: Rollback Imediato (v2.48.0 $\rightarrow$ v2.47.0) | Alternativa 2: Scaling Emergencial (RDS + Pool) |
+| :--- | :--- | :--- |
+| **Tempo de Execução** | **$< 3$ minutos** (Rollout direto no Argo CD / Kubernetes) | **15 a 30+ minutos** (Resize de instância RDS, reboot/failover) |
+| **Risco de Downtime** | **Mínimo:** Rolling update controlado e reversão de configurações | **Alto:** Possível interrupção total durante failover Multi-AZ sob 240 conexões |
+| **Confiabilidade** | **Alta:** Retorno imediato ao baseline estável (timeout de 5s testado) | **Baixa:** Não resolve o thundering herd nem a lógica ineficiente do batch |
+
+### Decisão Técnica
+**Executar Rollback Imediato para v2.47.0.**  
+Aumentar o RDS sob estado de saturação crítica cria risco inaceitável de corrupção de lockings e downtime prolongado.
+
+---
+
+## 3. Plano de Ação & Comandos Operacionais ($< 5$ Minutos)
+
+### Passo 1: Executar Rollback Imediato
+```bash
+# Executar rollback via Argo CD CLI ou via kubectl
+argocd app rollback chronos-api --to-revision v2.47.0 || \
+kubectl rollout undo deployment/chronos-api -n production
+```
+
+### Passo 2: Monitorar Conclusão do Rollout
+```bash
+# Validar se os 12 pods da versão estável subiram corretamente
+kubectl rollout status deployment/chronos-api -n production --timeout=120s
+```
+
+### Passo 3: Limpeza de Conexões Residuais / Reboot Controlado (Se necessário)
+```bash
+# Se conexões zumbis persistirem no RDS:
+aws rds reboot-db-instance \
+  --db-instance-identifier chronos-postgres-prod \
+  --no-force-failover \
+  --region us-east-1
+```
+
+### Passo 4: Validação de Logs e Circuit Breaker
+```bash
+# Verificar redução de erros e retorno do circuit breaker para CLOSED
+kubectl logs -n production -l app=chronos-api --tail=100 -f | grep -E "ERROR|WARN|circuit-breaker"
+```
+
+### Passo 5: Acompanhar Métricas de Conexão no RDS via CloudWatch
+```bash
+aws cloudwatch get-metric-data --metric-data-queries '[
+  {
+    "Id": "m1",
+    "MetricStat": {
+      "Metric": {
+        "Namespace": "AWS/RDS",
+        "MetricName": "DatabaseConnections",
+        "Dimensions": [{ "Name": "DBInstanceIdentifier", "Value": "chronos-postgres-prod" }]
+      },
+      "Period": 60,
+      "Stat": "Average"
+    }
+  }
+]' --start-time $(date -u -d '10 minutes ago' +%Y-%m-%dT%H:%M:%SZ) --end-time $(date -u +%Y-%m-%dT%H:%M:%SZ)
+```
+
+---
+
+## 4. Critérios de Saída e Validação de Saúde (SLA/SLO)
+
+Após a aplicação do rollback, os seguintes limiares operacionais devem ser validados:
+
+1. **Latência de Aplicação (p95):** $\le 450\text{ms}$ para tráfego $\ge 2.000\text{ req/s}$.
+2. **Taxa de Erro HTTP 5xx:** $< 0.3\%$.
+3. **Conexões Ativas no RDS:** $\le 160$ conexões (utilização $< 65\%$ da capacidade física).
+4. **Fila Reactor (`chronos-transactions`):** Consumer lag em queda constante até estabilizar em $0\text{ min}$.
+5. **Circuit Breaker:** Estado retornado para `CLOSED`.

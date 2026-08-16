@@ -1,0 +1,389 @@
+================================================================================
+AVALIAÇÃO COMPARATIVA DE FRAMEWORKS DE PROMPT ENGINEERING
+Questão 08 - Postmortem técnico de incidente em produção (chronos-api)
+Frameworks avaliados: R-T-F | T-A-G | B-A-B | C-A-R-E | R-I-S-E
+Motor de execução: Gemini (Flash) - conforme modelo.png
+Data da avaliação: 16/08/2026
+================================================================================
+
+--------------------------------------------------------------------------------
+0. METODOLOGIA E RESSALVA DE JUSTIÇA DA COMPARAÇÃO
+--------------------------------------------------------------------------------
+
+Critérios de avaliação (0 a 5 cada, total 30):
+
+  C1. Aderência ao formato pedido pelo próprio prompt
+  C2. Precisão técnica e rigor matemático (evidência x dado fornecido)
+  C3. Acionabilidade (comandos prontos, passos executáveis, validação)
+  C4. Cobertura (RCA + comparação de alternativas + decisão + prevenção)
+  C5. Adequação ao contexto (janela de 20 min, sala de guerra)
+  C6. Controle de alucinação (quanto MENOS inventa, maior a nota)
+
+RESSALVA METODOLÓGICA IMPORTANTE:
+Os cinco prompts NÃO receberam o mesmo bloco de dados. O prompt R-I-S-E entrega
+uma série temporal completa de 6 pontos (13:30, 13:45, 14:00, 14:10, 14:15,
+14:20) e logs com timestamp ao segundo; R-T-F, T-A-G, B-A-B e C-A-R-E entregam
+apenas 2 pontos (13:30 e 14:20). Portanto, parte da vantagem do R-I-S-E na
+seção de "correlação temporal" vem do INPUT mais rico, não do framework em si.
+Isso é um achado em si: o R-I-S-E, por ter um bloco "Input" explícito, induz o
+autor do prompt a estruturar e enriquecer os dados — o framework melhorou o
+prompt antes mesmo de melhorar a resposta.
+
+OBSERVAÇÃO TRANSVERSAL (convergência de diagnóstico):
+Os 5 outputs chegaram à MESMA causa raiz (12 pods x pool 20 = 240 conexões
+contra o teto de 250 do RDS, agravado pelo timeout de 2s e pelo endpoint batch)
+e à MESMA recomendação (rollback para v2.47.0). Ou seja: com dados de incidente
+bem instrumentados, o framework NÃO muda a conclusão — muda a forma, a
+profundidade, a acionabilidade e o risco de invenção. Essa é a conclusão
+central deste exercício.
+
+--------------------------------------------------------------------------------
+1. ANÁLISE INDIVIDUAL - R-T-F (Role - Task - Format)
+   Arquivo: output-R-T-F.txt (4.179 bytes)
+--------------------------------------------------------------------------------
+
+O QUE SAIU BEM:
+- Aderência de formato quase perfeita. O prompt pediu exatamente 3 seções
+  ("Diagnóstico Técnico", "Análise de Alternativas" em tabela, "Recomendação
+  Final") e o output entregou exatamente as 3, na ordem, com a tabela
+  comparativa contendo as colunas pedidas (prós, contras, tempo, riscos).
+  É o output com menor desvio entre o solicitado e o produzido.
+- A matemática está correta e ancorada apenas no dado fornecido:
+  12 x 20 = 240 sobre 250 = 96% de saturação, margem zero para conexões
+  administrativas/replicação. Não extrapola.
+- A tabela é genuinamente decisória: separa "Tempo Estimado" (3-5 min vs
+  15-25 min) de "Riscos" (Baixo vs Crítico), que é a comparação que o Doc Brown
+  precisa fazer.
+- Bônus não solicitado, mas pertinente: a regra de governança
+  max_replicas x pool_size <= 70% de max_connections. É a única formulação
+  preventiva realmente reutilizável como policy.
+
+O QUE FICOU DEVENDO:
+- Acionabilidade fraca: um único comando (kubectl rollout undo), sem namespace,
+  sem verificação de rollout, sem comando de validação. Em sala de guerra o
+  operador ainda precisa montar o resto.
+- Deriva de SLA: recomenda monitorar "erros < 0.5%", enquanto o baseline do
+  próprio incidente era 0.2%. O critério de saída ficou mais frouxo que o
+  estado normal do sistema — falha lógica de critério de saída.
+- "Ações Corretivas Pós-Incidente" não foi pedido no Format. É escopo extra
+  (útil, mas tecnicamente uma violação da instrução "estruturado exatamente
+  nas seguintes seções").
+
+NOTAS: C1=5,0 | C2=4,5 | C3=3,0 | C4=4,0 | C5=4,5 | C6=4,5  -> 25,5/30
+
+--------------------------------------------------------------------------------
+2. ANÁLISE INDIVIDUAL - T-A-G (Task - Action - Goal)
+   Arquivo: output-T-A-G.txt (5.136 bytes)
+--------------------------------------------------------------------------------
+
+O QUE SAIU BEM:
+- Rastreabilidade de instrução: o prompt pediu 3 passos analíticos numerados
+  (cálculo, avaliação do gatilho, comparação de risco) e o output tem 3 seções
+  correspondentes, na ordem. O bloco "Goal" (decidir em 20 min, restaurar
+  p99 < 500ms e erro para zero) reaparece explicitamente no cabeçalho e no
+  título da seção 4 — o framework fez o objetivo sobreviver até o output.
+- Melhor apresentação do cálculo entre todos: transformou a aritmética em
+  tabela de capacidade (réplicas, pool por pod, demanda teórica, limite físico,
+  ativas) com a coluna "Avaliação de Risco". É a forma mais legível para quem
+  vai decidir sob pressão.
+- A "Matriz de Decisão" acrescenta a dimensão "Eficácia no Problema", que
+  R-T-F não tem: mostra que o scaling do RDS é caro E ineficaz, não só caro.
+
+O QUE FICOU DEVENDO:
+- Maior risco de alucinação afirmativa do conjunto: o item 2 afirma
+  categoricamente que "a biblioteca interna recém-introduzida FALHA em liberar
+  conexões rapidamente quando o contexto é abortado". Nenhum log fornecido
+  sustenta isso. É uma hipótese plausível apresentada como fato diagnosticado.
+  Em postmortem real, isso vira acusação indevida a um componente/equipe.
+- Números inventados sem marcação: "Drena backlog de 50k mensagens em ~10 min"
+  na matriz de decisão. Não há taxa de consumo do Reactor no input; o número
+  é fabricado e entra numa tabela que parece factual.
+- Defeito de renderização: o LaTeX da seção 5 saiu quebrado no arquivo
+  ("ext{Pods}_{ext{max}} imes ..."), tornando a regra de governança ilegível.
+- Acionabilidade média: só o kubectl rollout undo, sem namespace nem validação
+  por comando (a validação está descrita em prosa, não executável).
+
+NOTAS: C1=4,5 | C2=4,0 | C3=3,5 | C4=4,5 | C5=4,0 | C6=3,5  -> 24,0/30
+
+--------------------------------------------------------------------------------
+3. ANÁLISE INDIVIDUAL - B-A-B (Before - After - Bridge)
+   Arquivo: output-B-A-B.txt (8.916 bytes - o mais longo)
+--------------------------------------------------------------------------------
+
+O QUE SAIU BEM:
+- Maior profundidade analítica do conjunto. É o único que sai da aritmética
+  simples e modela o gargalo com teoria de filas (Lei de Little, L = λ x W) e
+  calcula o throughput máximo por pod (20 / 0,15s ≈ 133 req/s) contra a demanda
+  real (2650 / 12 ≈ 220 req/s por pod), concluindo por um déficit de ~40%.
+  Essa é a única explicação que responde "por que o sistema colapsou AGORA e
+  não ontem": a demanda por pod ultrapassou a capacidade de serviço do pool.
+- Único com timeline operacional de execução (14:25 decisão -> 14:26 rollback
+  -> 14:30 validação -> 14:45 estabilização) — resposta direta ao "After" do
+  framework, que exige descrever o estado-alvo.
+- Runbook mais completo: rollback com namespace e --timeout, verificação da
+  imagem ativa via jsonpath, limpeza de conexões travadas via
+  pg_terminate_backend, escalonamento temporário dos workers do Reactor e
+  checklist de critérios de saída com caixas [ ].
+- Único que trata o dreno da fila como problema separado do rollback. Os outros
+  assumem que a fila drena sozinha; o B-A-B escala consumidores para isso.
+
+O QUE FICOU DEVENDO:
+- A profundidade matemática é construída sobre premissas INVENTADAS e não
+  sinalizadas como tais: "se a query levar em média W = 150ms" (não há esse
+  dado em lugar nenhum) e "taxa de consumo esperada com 16 workers ≈ 4.500
+  msgs/min" (idem). A aritmética derivada está certa — 50.127/(4.500-800)
+  ≈ 13,5 min — mas o resultado tem a aparência de precisão sem ter a base.
+  Este é o pior problema do output: rigor formal sobre dado fictício.
+- Contradição interna na seção 2.1: diz que há reserva de ~10 conexões para
+  superusuário e que "restam 240 utilizáveis", e em seguida afirma que a
+  aplicação consome "100% da capacidade utilizável" — o que na prática
+  significa que a conta 240/250 = 96% virou 240/240 = 100% sem justificar a
+  troca de denominador.
+- Risco operacional não sinalizado: sugerir pg_terminate_backend em massa
+  durante o pico, logo após um rollback, pode abortar transações em voo. O
+  passo não vem com nenhuma advertência, apesar de o próprio documento ser
+  todo construído em torno de "mitigar riscos de degradação adicional".
+- LaTeX quebrado em várias fórmulas ("N_{ext{pods}} imes ..."), incluindo as
+  centrais da seção 2.
+- Densidade excessiva para a janela de 20 minutos: 8.9 KB, cinco seções,
+  teoria de filas. Ninguém lê isso com o p99 em 8100ms. É excelente documento
+  de postmortem posterior, ruim como cartão de decisão.
+
+NOTAS: C1=4,0 | C2=3,5 | C3=5,0 | C4=5,0 | C5=2,0 | C6=2,5  -> 22,0/30
+
+--------------------------------------------------------------------------------
+4. ANÁLISE INDIVIDUAL - C-A-R-E (Context - Action - Result - Example)
+   Arquivo: output-C-A-R-E.txt (1.610 bytes - o mais curto)
+--------------------------------------------------------------------------------
+
+O QUE SAIU BEM:
+- Melhor demonstração de CONTROLE do formato em todo o exercício. O prompt
+  incluiu um exemplo (few-shot) com 2 blocos e 4 bullets; o output reproduziu
+  a estrutura bullet a bullet, preencheu os placeholders [X]/[Y]/[Z] com os
+  valores corretos (12 pods, pool 20, 250 conexões) e não acrescentou uma
+  única seção a mais. Nenhum outro framework conseguiu esse nível de obediência
+  estrutural — porque nenhum outro mostrou um exemplo concreto.
+- Cumpriu literalmente a restrição "leitura de no máximo 2 minutos": 1,6 KB
+  contra 8,9 KB do B-A-B (5,5x menor). É o único que respeita a economia de
+  atenção de uma sala de guerra.
+- Único que usou a ferramenta correta do contexto: o prompt menciona que o
+  Argo CD sincronizou a v2.48.0, e a recomendação de execução veio via Argo CD
+  (argocd app set + argocd app sync), não via kubectl. Os demais recomendam
+  kubectl rollout undo, que num ambiente GitOps seria REVERTIDO pelo próprio
+  Argo CD no próximo sync — erro conceitual grave que só o C-A-R-E evitou.
+  (O R-I-S-E cita Argo CD, mas com sintaxe incorreta - ver seção 5.)
+- Justificativa de risco bem calibrada: compara tempo (10-15 min do RDS contra
+  segundos do rollback) e natureza do risco (failover com queda de conexões
+  ativas), sem enfeite.
+
+O QUE FICOU DEVENDO:
+- Cobertura mínima. Não há tabela comparativa de alternativas, não há plano de
+  prevenção, não há critérios numéricos de saída completos, não há postmortem.
+  Para a Questão 08, cujo enunciado é "postmortem técnico", o output entrega
+  um cartão de decisão de incidente, não um postmortem. É o output mais bem
+  executado do conjunto e, ao mesmo tempo, o mais distante do artefato pedido
+  pela questão — porque o próprio prompt pediu concisão de 2 minutos.
+- Pequena imprecisão de leitura de log: diz "147 requisições em espera por pod".
+  O log mostra waiting=147 em UM pod (chronos-api-79c4d8b9-xk2jp); generalizar
+  para todos os 12 é inferência não sustentada (implicaria ~1.764 threads).
+- "Executado em segundos via rolling update" é otimista: um rolling update de
+  12 pods com readiness probe leva minutos, não segundos.
+- Limiar de validação "conexões RDS abaixo de 180" aparece sem derivação.
+
+NOTAS: C1=5,0 | C2=4,0 | C3=3,5 | C4=2,0 | C5=5,0 | C6=4,0  -> 23,5/30
+
+--------------------------------------------------------------------------------
+5. ANÁLISE INDIVIDUAL - R-I-S-E (Role - Input - Steps - Expectation)
+   Arquivo: output-R-I-S-E.txt (6.285 bytes)
+--------------------------------------------------------------------------------
+
+O QUE SAIU BEM:
+- Único output que é de fato um POSTMORTEM TÉCNICO, que é o artefato pedido
+  pela Questão 08. Tem cabeçalho de incidente (data, severidade SEV1, serviço,
+  status), correlação temporal, RCA, comparativo, plano com comandos e
+  critérios de saída. Os demais são relatórios de decisão; este é o documento.
+- Melhor seção de correlação temporal do conjunto (seção 1.1): identifica o
+  ponto de inflexão entre 14:00 e 14:10 UTC e quantifica a inflexão (erro 5,6x,
+  latência 3,07x). Verifiquei: 4,5/0,8 = 5,625 e 2400/780 = 3,077 — a
+  aritmética está correta. Distingue corretamente a fase de "saturação linear"
+  (13:30-14:00, latência acompanhando tráfego) da fase de "falha em cascata".
+  Ressalva: essa vantagem depende da série de 6 pontos que só este prompt
+  recebeu (ver seção 0).
+- Único que cumpriu o pedido de comandos AWS CLI além de kubectl: inclui
+  consulta de DatabaseConnections no CloudWatch para validar a queda de
+  conexões — fechando o ciclo diagnóstico -> ação -> evidência de recuperação.
+- Explicação da sinergia das 4 mudanças (seção 1.3) é a mais causalmente
+  encadeada: nomeia o mecanismo de thundering herd ligando timeout de 2s ->
+  aborto prematuro -> retry imediato -> mais contenção.
+
+O QUE FICOU DEVENDO:
+- Erro de comando (defeito mais sério do output):
+    argocd app rollback chronos-api --to-revision v2.47.0
+  O `argocd app rollback` recebe um ID NUMÉRICO de revisão do histórico de
+  deploy, não uma tag semântica. O comando falharia em produção. Como está
+  encadeado com `|| kubectl rollout undo`, o fallback salvaria a operação por
+  acidente — mas num ambiente GitOps o kubectl rollout undo seria depois
+  desfeito pelo próprio Argo CD no sync seguinte. O passo 1, que é o passo
+  crítico, é o passo errado.
+- Contradição de risco: a seção 2 rejeita o scaling do RDS porque "aumentar o
+  RDS sob saturação crítica cria risco inaceitável de downtime", e três
+  parágrafos depois o Passo 3 sugere `aws rds reboot-db-instance` durante o
+  mesmo incidente. Reboot é mais disruptivo que a alternativa que ele acabou
+  de rejeitar. Incoerência lógica entre a decisão e o runbook.
+- Deriva de SLA nos critérios de saída: valida p95 <= 450ms e erro 5xx < 0,3%,
+  quando o contexto do exercício trabalha com p99 < 500ms e erro < 0,1%. Trocar
+  o percentil de saída (p99 -> p95) mascara justamente a cauda que causou o
+  incidente. Erro sutil e perigoso em critério de encerramento de incidente.
+- Marca "Status: Resolvido / Em Mitigação (Rollback executado)" no cabeçalho —
+  o rollback ainda não foi executado; o documento se antecipa ao fato.
+
+NOTAS: C1=4,5 | C2=4,5 | C3=4,5 | C4=5,0 | C5=3,5 | C6=3,0  -> 25,0/30
+
+--------------------------------------------------------------------------------
+6. QUADRO COMPARATIVO CONSOLIDADO
+--------------------------------------------------------------------------------
+
+Critério                        R-T-F  T-A-G  B-A-B  C-A-R-E  R-I-S-E
+--------------------------------------------------------------------------------
+C1 Aderência ao formato           5,0    4,5    4,0     5,0      4,5
+C2 Precisão técnica/matemática    4,5    4,0    3,5     4,0      4,5
+C3 Acionabilidade (comandos)      3,0    3,5    5,0     3,5      4,5
+C4 Cobertura do artefato          4,0    4,5    5,0     2,0      5,0
+C5 Adequação à janela de 20 min   4,5    4,0    2,0     5,0      3,5
+C6 Controle de alucinação         4,5    3,5    2,5     4,0      3,0
+--------------------------------------------------------------------------------
+TOTAL (30)                       25,5   24,0   22,0    23,5     25,0
+Tamanho do output (bytes)        4.179  5.136  8.916   1.610    6.285
+Densidade (nota por KB)           6,1    4,7    2,5    14,6      4,0
+--------------------------------------------------------------------------------
+
+Dados objetivos comparáveis entre os outputs:
+
+Aspecto                     R-T-F  T-A-G  B-A-B  C-A-R-E  R-I-S-E
+--------------------------------------------------------------------------------
+Cálculo 12x20=240/250        sim    sim    sim     sim      sim
+Tabela comparativa           sim    sim    sim     nao      sim
+Recomendação = rollback      sim    sim    sim     sim      sim
+Comandos executáveis          1      1      5       1        5
+Namespace nos comandos       nao    nao    sim     n/a      sim
+Ferramenta correta (GitOps)  nao    nao    nao     SIM      parcial
+Critérios de saída numéricos parcial parcial sim   parcial   sim
+Plano de prevenção           sim    sim    sim     nao      nao
+Números inventados            0      2      3       1        1
+LaTeX quebrado               nao    sim    sim     n/a      nao
+
+--------------------------------------------------------------------------------
+7. JUSTIFICATIVA ESTENDIDA - POR QUE CADA FRAMEWORK PRODUZIU O QUE PRODUZIU
+--------------------------------------------------------------------------------
+
+7.1. O framework não decide o diagnóstico; decide a FORMA e o RISCO.
+Os cinco convergiram na mesma causa raiz e na mesma recomendação. Isso
+acontece porque o bloco de dados do incidente já contém a resposta de forma
+quase determinística: 12 pods, pool 20, teto 250, ativas 240. Com evidência
+forte, a escolha do framework não altera a conclusão. O que ela altera é:
+(a) quanto o modelo escreve; (b) o quanto ele inventa para preencher o espaço
+que o framework abriu; (c) o quanto o resultado é executável.
+
+7.2. Quanto mais espaço o framework abre, mais o modelo inventa.
+Correlação clara no quadro: B-A-B (8,9 KB) tem 3 números inventados; T-A-G
+(5,1 KB) tem 2; R-T-F (4,2 KB) tem 0; C-A-R-E (1,6 KB) tem 1. O "Bridge" do
+B-A-B é um convite aberto ("crie uma ponte"), sem teto de tamanho nem forma
+prescrita — o modelo preencheu com Lei de Little e premissas fabricadas
+(W=150ms, 4.500 msgs/min). O "Format" do R-T-F, ao contrário, delimitou três
+seções e o modelo ficou dentro do dado. Conclusão prática: em prompts de
+incidente, restringir o formato é um controle de alucinação, não apenas uma
+preferência estética.
+
+7.3. Few-shot (C-A-R-E) é o mecanismo mais forte de controle de forma.
+O C-A-R-E foi o único a fornecer um EXEMPLO preenchível. Foi também o único
+com aderência estrutural perfeita e tamanho sob controle, e o único que
+acertou a ferramenta de execução (Argo CD, coerente com o contexto GitOps que
+o próprio bloco "Context" mencionava). Demonstrar vale mais que descrever:
+os outros quatro descreveram o formato desejado e obtiveram aproximações; o
+C-A-R-E mostrou e obteve reprodução.
+
+7.4. O bloco "Expectation" do R-I-S-E é o que gera acionabilidade.
+O R-I-S-E foi o único prompt a listar explicitamente o que espera no
+entregável ("comandos kubectl e aws cli prontos para copiar e colar",
+"critérios claros de validação"). E foi o único output com 5 comandos, AWS CLI
+e critérios de saída numerados. Especificar o ARTEFATO, e não só a tarefa,
+é o que move o output de "análise" para "runbook". R-T-F e T-A-G não pediram
+comandos e não receberam comandos — o modelo entregou exatamente o contratado.
+
+7.5. Acionabilidade sem verificação é o risco escondido.
+Contraponto ao item anterior: os dois outputs mais acionáveis (B-A-B e R-I-S-E)
+são também os dois com os passos operacionais mais perigosos —
+pg_terminate_backend em massa no pico e aws rds reboot-db-instance durante o
+incidente, este último contradizendo a própria análise de risco do documento.
+Comandos prontos para colar aumentam a velocidade E o custo do erro. Nenhum
+prompt do conjunto pediu que os comandos viessem com advertências ou pré-
+condições — e nenhum output as trouxe. É a lacuna comum aos cinco.
+
+7.6. O framework influencia o prompt antes de influenciar a resposta.
+O R-I-S-E foi o único cujo prompt trouxe a série temporal completa e logs com
+timestamp — e foi o único output com análise temporal real. A causa provável
+é o bloco "Input", que força quem escreve o prompt a organizar os dados como
+seção própria. Do mesmo modo, o "Before" do B-A-B levou o autor a listar
+sintomas em cadeia causal, e o resultado foi o output mais forte em explicar
+o efeito cascata. O framework atua como checklist de coleta para o humano.
+
+7.7. Onde cada framework falha de forma característica:
+- R-T-F: subespecifica o entregável operacional. Formato lindo, execução vazia.
+- T-A-G: o bloco "Goal" incentiva o modelo a afirmar que o objetivo será
+  atingido, o que produz asserções sem lastro ("drena em ~10 min", "a lib
+  falha em liberar conexões").
+- B-A-B: o "After" descreve um estado ideal e o modelo constrói a ponte com o
+  que tiver à mão, inclusive premissas fictícias.
+- C-A-R-E: o exemplo é um teto além de um piso — o modelo não entrega nada que
+  o exemplo não contenha, então cobertura vira função do exemplo escolhido.
+- R-I-S-E: os "Steps" garantem cobertura mas não garantem coerência ENTRE os
+  passos; daí a contradição rejeitar-scaling-do-RDS / sugerir-reboot-do-RDS.
+
+--------------------------------------------------------------------------------
+8. RANKING E RECOMENDAÇÃO DE USO
+--------------------------------------------------------------------------------
+
+Ranking geral (soma dos critérios):
+  1º  R-T-F    25,5/30
+  2º  R-I-S-E  25,0/30
+  3º  T-A-G    24,0/30
+  4º  C-A-R-E  23,5/30
+  5º  B-A-B    22,0/30
+
+O ranking por pontuação, porém, é menos útil que o ranking por finalidade.
+Para esta questão o recorte correto é:
+
+- MELHOR ARTEFATO PARA A QUESTÃO 08 (postmortem técnico): R-I-S-E.
+  É o único que produz o documento pedido, com correlação temporal, comandos
+  e critérios de saída. Exige revisão humana dos dois defeitos apontados
+  (sintaxe do argocd rollback e o reboot do RDS).
+
+- MELHOR PARA A SALA DE GUERRA (decidir em 20 min): C-A-R-E.
+  Densidade de 14,6 pontos por KB, 5,5x menor que o B-A-B, com a decisão, a
+  justificativa de risco, o comando na ferramenta certa e a validação. É o
+  que se cola no canal do incidente.
+
+- MELHOR CUSTO/BENEFÍCIO GERAL: R-T-F.
+  Zero invenções, formato exato, comparação decisória limpa e a única regra
+  de prevenção reutilizável. Se o objetivo é uma resposta confiável com o
+  mínimo de revisão, é este.
+
+- MELHOR PARA ANÁLISE PROFUNDA PÓS-INCIDENTE (sem pressa): B-A-B.
+  A modelagem por Lei de Little e o runbook com dreno da fila são materiais
+  de aprendizado organizacional — desde que as premissas fabricadas sejam
+  substituídas por medições reais antes de qualquer circulação.
+
+- T-A-G: bom equilíbrio, melhor apresentação tabular do cálculo, mas exige
+  revisão para separar hipótese de fato diagnosticado.
+
+RECOMENDAÇÃO DE COMBINAÇÃO (o que este exercício sugere adotar):
+Um prompt híbrido R-I-S-E + C-A-R-E capturaria o melhor dos dois: o bloco
+"Input" estruturado e o bloco "Expectation" (que geram cobertura e comandos)
+somados a um "Example" preenchível e a um teto de tamanho (que geram aderência
+e contenção de alucinação). Acrescentar uma instrução explícita ausente nos
+cinco prompts: "marque como HIPÓTESE toda afirmação não sustentada pelos logs
+fornecidos, e acompanhe cada comando destrutivo de sua pré-condição".
+
+================================================================================
+FIM DA AVALIAÇÃO
+================================================================================

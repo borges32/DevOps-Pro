@@ -1,0 +1,80 @@
+# Relatório de Causa Raiz (RCA) e Plano de Contingência
+
+**Incidente:** Esgotamento de Conexões no RDS PostgreSQL Ledger / Degradação Crítica da `chronos-api`  
+**Data:** 16 de Agosto de 2026 | **Severidade:** P1 / Crítico  
+**Meta de Mitigação:** Decisão e execução técnica em < 20 min para restaurar SLA (p99 < 500ms, Taxa de Erros < 0.1%).
+
+---
+
+## 1. Análise Matemática e Capacidade de Conexões
+
+| Métrica / Parâmetro | Valor Configurado / Observado | Avaliação de Risco |
+|---|---|---|
+| **Réplicas Ativas (HPA Máximo)** | 12 pods | Capacidade máxima atingida |
+| **Tamanho do Pool por Pod (`max_conn`)** | 20 conexões | Configurado na nova biblioteca |
+| **Demanda Teórica Máxima** | **240 conexões** ($12 \times 20$) | **96.0%** do limite físico do banco |
+| **Limite Físico RDS PostgreSQL (`max_connections`)** | 250 conexões | Apenas 10 conexões de margem |
+| **Conexões Ativas no Banco (Atual)** | **240 / 250** conexões | Saturação quase total (96%) |
+
+### Diagnóstico de Concorrência
+O dimensionamento estático do pool ($12 \times 20 = 240$) consome virtualmente todo o pool global do banco de dados (250). Sob pico de tráfego (2.650 req/s), a margem residual de apenas 10 conexões é disputada por tarefas administrativas, replicação e processos em background (ex.: autovacuum). 
+
+Isso provocou o enfileiramento massivo identificado nos pods (`[ledger-client] connection pool exhausted (max=20, active=20, waiting=147)`), travando os handlers HTTP e ativando o circuit breaker.
+
+---
+
+## 2. Análise de Causa Raiz (Deploy v2.48.0)
+
+A exaustão de conexões foi desencadeada pela combinação de dois fatores principais introduzidos no deploy da `v2.48.0`:
+
+1. **Gatilho Principal — Novo Endpoint `/v2/transactions/batch` + Redução de Timeout (2s):**
+   * Transações em batch retêm conexões do pool por períodos mais longos devido ao volume de dados inseridos/consultados por requisição.
+   * Ao reduzir o timeout do Ledger de 5s para 2s, transações batch pesadas começaram a abortar abruptamente (`query timeout after 2000ms`). Queries interrompidas geraram cancelamentos de contexto (`context deadline exceeded`) e tempestades de retentativas imediatas pelos clientes, inflacionando a retenção de conexões no pool.
+
+2. **Fator Amplificador — Nova Biblioteca Interna de Pool:**
+   * A biblioteca interna recém-introduzida falha em liberar conexões rapidamente quando o contexto da requisição é abortado por timeout, mantendo conexões bloqueadas no Postgres e exaurindo o limite de 20 conexões ativas por pod.
+
+3. **Efeito Cascata no Sistema:**
+   * **Circuit Breaker Aberto:** Taxa de falha atingiu 87% (limiar de 50%).
+   * **Degradação de SLA:** Latência p99 saltou de 420ms para **8.100ms**; taxa de erro subiu para **11.7%**.
+   * **Acúmulo de Mensagens:** Reactor atingiu **50.127 mensagens acumuladas**, crescendo a ~800/min com lag de 18 min.
+
+---
+
+## 3. Matriz de Decisão: Rollback vs. Escalonamento Vertical
+
+| Critério | Opção A: Rollback Imediato (v2.47.0) | Opção B: Scale-Up Vertical do RDS |
+|---|---|---|
+| **Tempo de Execução** | **< 3 minutos** (Deploy reverso no Kubernetes) | **10 a 25 minutos** (Provisionamento + Failover do RDS) |
+| **Risco Operacional** | **Muito Baixo** (Versão testada e validada em produção) | **Alto** (Induz downtime/reinicialização durante o switchover) |
+| **Eficácia no Problema** | **Alta** (Remove endpoint instável e restaura pool anterior estável) | **Baixa/Média** (Aumenta conexões, mas mantém o vazamento e query timeouts) |
+| **Recuperação de SLA** | Imediata (Drena backlog de 50k mensagens em ~10 min) | Tardia (O backlog no Reactor continuará crescendo durante o resize) |
+
+---
+
+## 4. Plano de Ação Recomendado (Decisão em até 20 min)
+
+### Passo 1: Executar Rollback Imediato para v2.47.0 (Tempo estimado: 2–3 min)
+* Executar rollback imediato no cluster Kubernetes:
+  ```bash
+  kubectl rollout undo deployment/chronos-api
+  ```
+* A versão `v2.47.0` restaura a biblioteca de pool estável e o timeout seguro de 5s, estancando as falhas de conexão.
+
+### Passo 2: Acompanhamento da Drenagem do Reactor (Tempo estimado: 5–10 min)
+* Validar que as conexões ativas no RDS retornam para níveis seguros (< 150).
+* Monitorar o fechamento automático do Circuit Breaker.
+* Confirmar a redução do lag das 50.127 mensagens no Reactor até zerar.
+
+---
+
+## 5. Ações Corretivas Pós-Incidente (Prevenção)
+
+1. **Camada de Multiplexação de Conexões:**
+   * Implementar **AWS RDS Proxy** ou **PgBouncer** entre os pods da `chronos-api` e o PostgreSQL para desacoplar a escala do HPA da contagem física de conexões do banco.
+2. **Governança de Dimensionamento:**
+   * Definir a regra de dimensionamento:  
+     $$	ext{Pods}_{	ext{max}} 	imes 	ext{Pool}_{	ext{max}} \le 70\% 	imes 	ext{RDS}_{	ext{max\_connections}}$$
+3. **Refatoração do Batch e Biblioteca Interna:**
+   * Tratar transações batch de forma assíncrona ou particionada.
+   * Corrigir a liberação de conexões na biblioteca interna em cenários de `context.Canceled` e `context.DeadlineExceeded`.
